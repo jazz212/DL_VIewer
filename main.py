@@ -30,6 +30,23 @@ from PyQt6.QtWidgets import (
 
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
 SUBMITTED_PATH = os.path.join(os.path.dirname(__file__), "submitted.json")
+SUBJECTS_PATH = os.path.join(os.path.dirname(__file__), "subjects.json")
+
+# Seeded from the user's actual enrolled courses (SY2627-1T) so the subject
+# picker has options from the very first tag, not just after some manual
+# typing has built up a history. Edit this list directly if your course
+# load changes next term.
+KNOWN_SUBJECTS = [
+    "Computer Graphics Programming",
+    "Euthenics 2",
+    "Game Development",
+    "Information Assurance and Security (Data Privacy)",
+    "IT Capstone Project 2",
+    "IT Service Management",
+    "Network Technology 2",
+    "School Grade Monitoring",
+]
+
 
 def load_config():
     if not os.path.isfile(CONFIG_PATH):
@@ -55,12 +72,32 @@ def save_submitted(ids):
     with open(SUBMITTED_PATH, "w", encoding="utf-8") as f:
         json.dump(sorted(ids), f, indent=2)
 
+def load_subjects():
+    """Returns {event_uid: subject_name} — manually tagged by the user,
+    since the eLMS ICS feed doesn't include course/subject info on
+    assignment deadline events at all (confirmed by inspecting the raw
+    feed: SUMMARY/DESCRIPTION/CATEGORIES are all empty or unrelated)."""
+    if not os.path.isfile(SUBJECTS_PATH):
+        return {}
+    try:
+        with open(SUBJECTS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+def save_subjects(subjects):
+    with open(SUBJECTS_PATH, "w", encoding="utf-8") as f:
+        json.dump(subjects, f, indent=2, ensure_ascii=False)
+
 def event_id(ev):
-    """Stable-ish ID for an event: the ICS feed doesn't expose a UID through
-    our parsing, so summary + exact deadline is the best key we have. If
-    eLMS ever reuses an identical title at an identical time for two
-    different assignments, they'd collide — acceptable tradeoff here."""
-    return f"{ev['summary']}|{ev['end'].isoformat()}"
+    """Stable ID for an event. Prefers the calendar's own UID field, which
+    is guaranteed unique per event by the ICS spec. Falls back to
+    summary+deadline+location only if a feed is somehow missing UIDs —
+    that fallback can collide when two different subjects share an
+    identical title and identical due time, which is the bug UID avoids."""
+    if ev.get('uid'):
+        return ev['uid']
+    return f"{ev['summary']}|{ev['end'].isoformat()}|{ev.get('location', '')}"
 
 class HeaderControls(QWidget):
     def __init__(self, parent=None):
@@ -195,6 +232,9 @@ class FetchThread(QThread):
                     'summary': str(comp.get('SUMMARY', 'No title')),
                     'location': str(comp.get('LOCATION', comp.get('DESCRIPTION', ''))),
                     'end': end,
+                    'uid': str(comp.get('UID', '')) or None,
+                    'subject': None,  # eLMS's ICS feed doesn't include this;
+                                       # subjects are tagged manually in the UI
                 })
             events.sort(key=lambda e: e['end'])
             self.fetched.emit(events)
@@ -202,11 +242,14 @@ class FetchThread(QThread):
             self.error.emit(str(exc))
 
 class CardWidget(QFrame):
-    def __init__(self, event, is_submitted=False, on_toggle_submitted=None, parent=None):
+    def __init__(self, event, is_submitted=False, on_toggle_submitted=None,
+                 subject=None, on_edit_subject=None, parent=None):
         super().__init__(parent)
         self.event = event
         self.is_submitted = is_submitted
         self.on_toggle_submitted = on_toggle_submitted
+        self.subject = subject
+        self.on_edit_subject = on_edit_subject
         self.setAutoFillBackground(True)
 
         shadow = QGraphicsDropShadowEffect(self)
@@ -229,6 +272,17 @@ class CardWidget(QFrame):
         self.submitted_check.stateChanged.connect(self._handle_toggle)
         top_row.addWidget(self.submitted_check, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(top_row)
+
+        # Subject is user-tagged, not from the feed (eLMS's ICS export
+        # doesn't attach a course/subject to assignment events at all —
+        # confirmed by inspecting the raw feed). Shown as a small clickable
+        # badge; click to set or change it.
+        self.subject_btn = QPushButton(subject if subject else "+ Subject")
+        self.subject_btn.setFlat(True)
+        self.subject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.subject_btn.clicked.connect(self._handle_edit_subject)
+        self.subject_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.subject_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
         self.details_label = QLabel(event['location'])
         self.details_label.setWordWrap(True)
@@ -254,6 +308,10 @@ class CardWidget(QFrame):
         self.is_submitted = (state == Qt.CheckState.Checked.value)
         if self.on_toggle_submitted:
             self.on_toggle_submitted(self.event, self.is_submitted)
+
+    def _handle_edit_subject(self):
+        if self.on_edit_subject:
+            self.on_edit_subject(self.event)
 
     def format_remaining(self, end_dt):
         now = datetime.now()
@@ -292,6 +350,20 @@ class CardWidget(QFrame):
         self.time_label.setStyleSheet(f"color: {subtext_color}; border: none;")
         self.submitted_check.setStyleSheet(f"color: {subtext_color};")
 
+        if self.subject:
+            self.subject_btn.setStyleSheet(
+                "background-color: #6c5ce7; color: white; border-radius: 4px; "
+                "padding: 1px 6px; font-size: 10px; font-weight: bold; border: none;"
+            )
+        else:
+            # Unset state: a subtler dashed hint so it doesn't compete
+            # visually with tagged cards, but still reads as clickable.
+            dashed = '#718096' if is_dark else '#a0aec0'
+            self.subject_btn.setStyleSheet(
+                f"color: {dashed}; border: 1px dashed {dashed}; border-radius: 4px; "
+                "padding: 1px 6px; font-size: 10px;"
+            )
+
 class OverlayWindow(QWidget):
     def __init__(self):
         super().__init__()
@@ -314,6 +386,9 @@ class OverlayWindow(QWidget):
         self.thread = None  # holds the in-flight FetchThread, if any
         self.last_updated = None
         self.submitted_ids = load_submitted()
+        self.subjects = load_subjects()
+        self._last_displayed_events = []
+        self._last_empty_message = "No upcoming deadlines."
 
         self.build_ui()
         self.apply_theme()
@@ -537,7 +612,33 @@ class OverlayWindow(QWidget):
             self.submitted_ids.discard(eid)
         save_submitted(self.submitted_ids)
 
+    def handle_edit_subject(self, event):
+        eid = event_id(event)
+        current = self.subjects.get(eid, "")
+        # Offer previously-used subjects plus the seeded course list as a
+        # dropdown (editable, so typing something new still works).
+        existing = sorted(set(self.subjects.values()) | set(KNOWN_SUBJECTS))
+        start_index = existing.index(current) if current in existing else 0
+        text, ok = QInputDialog.getItem(
+            self, "Set Subject",
+            f"Subject for:\n{event['summary']}",
+            existing, start_index, editable=True
+        )
+        if not ok:
+            return
+        text = text.strip()
+        if text:
+            self.subjects[eid] = text
+        else:
+            self.subjects.pop(eid, None)
+        save_subjects(self.subjects)
+        # Refresh whatever's currently on screen so the badge updates
+        # immediately instead of needing a manual refresh.
+        self.populate_cards(self._last_displayed_events, self._last_empty_message)
+
     def populate_cards(self, events, empty_message="No upcoming deadlines."):
+        self._last_displayed_events = events
+        self._last_empty_message = empty_message
         self.clear_cards()
         self.scroll.setUpdatesEnabled(False)
         if not events:
@@ -567,6 +668,8 @@ class OverlayWindow(QWidget):
                     ev,
                     is_submitted=event_id(ev) in self.submitted_ids,
                     on_toggle_submitted=self.handle_submitted_toggle,
+                    subject=self.subjects.get(event_id(ev)),
+                    on_edit_subject=self.handle_edit_subject,
                 )
                 card.apply_theme(self.is_dark)
                 self.cards_layout.addWidget(card)

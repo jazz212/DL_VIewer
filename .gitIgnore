@@ -2,15 +2,15 @@
 # Never commit these; each user should have their own local copies.
 config.json
 submitted.json
- 
+subjects.json
+
 # Claude Code's local session/settings folder — machine-specific, not
 # needed by anyone else who clones this repo.
 .claude/
- 
+
 # Python cache
 __pycache__/
 *.pyc
- 
+
 # VS Code
 .vscode/
- 
